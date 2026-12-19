@@ -402,9 +402,47 @@ export const StartupView: React.FC<StartupViewProps> = ({
       return;
     }
 
-    const shareBpsVal = BigInt(Math.round(Number(revenueSharePct) * 100));
-    const origBpsVal = BigInt(Math.round(Number(originationFeePct) * 100));
-    const servBpsVal = BigInt(Math.round(Number(servicingFeePct) * 100));
+    let shareBpsVal: bigint;
+    let origBpsVal: bigint;
+    let servBpsVal: bigint;
+    try {
+      const sharePctNum = Number(revenueSharePct);
+      const origPctNum = Number(originationFeePct);
+      const servPctNum = Number(servicingFeePct);
+
+      if (
+        !Number.isFinite(sharePctNum) ||
+        !Number.isFinite(origPctNum) ||
+        !Number.isFinite(servPctNum)
+      ) {
+        setActionError('Revenue share and fee percentages must be valid finite numbers.');
+        return;
+      }
+
+      const shareBpsInt = Math.round(sharePctNum * 100);
+      const origBpsInt = Math.round(origPctNum * 100);
+      const servBpsInt = Math.round(servPctNum * 100);
+
+      if (shareBpsInt <= 0 || shareBpsInt > 10000) {
+        setActionError('Revenue share must be greater than 0% and at most 100% (1–10000 bps).');
+        return;
+      }
+      if (origBpsInt < 0 || origBpsInt >= 10000) {
+        setActionError('Origination fee must be between 0% and less than 100% (0–9999 bps).');
+        return;
+      }
+      if (servBpsInt < 0 || servBpsInt >= 10000) {
+        setActionError('Servicing fee must be between 0% and less than 100% (0–9999 bps).');
+        return;
+      }
+
+      shareBpsVal = BigInt(shareBpsInt);
+      origBpsVal = BigInt(origBpsInt);
+      servBpsVal = BigInt(servBpsInt);
+    } catch {
+      setActionError('Invalid percentage value entered for BPS conversion.');
+      return;
+    }
 
     try {
       await writeContractAsync({
@@ -803,7 +841,9 @@ export const StartupView: React.FC<StartupViewProps> = ({
             </label>
             <input
               type="number"
-              step="0.1"
+              min="0.01"
+              max="100"
+              step="0.01"
               value={revenueSharePct}
               onChange={(e) => setRevenueSharePct(e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-sm"
@@ -817,7 +857,9 @@ export const StartupView: React.FC<StartupViewProps> = ({
             </label>
             <input
               type="number"
-              step="0.1"
+              min="0"
+              max="99.99"
+              step="0.01"
               value={originationFeePct}
               onChange={(e) => setOriginationFeePct(e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-sm"
@@ -831,7 +873,9 @@ export const StartupView: React.FC<StartupViewProps> = ({
             </label>
             <input
               type="number"
-              step="0.1"
+              min="0"
+              max="99.99"
+              step="0.01"
               value={servicingFeePct}
               onChange={(e) => setServicingFeePct(e.target.value)}
               className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-sm"

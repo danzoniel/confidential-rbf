@@ -235,6 +235,9 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
   React.useEffect(() => {
     setActionError(null);
     setActionSuccess(null);
+  }, [selectedPool, address]);
+
+  React.useEffect(() => {
     refreshAll();
   }, [selectedPool, isConfirmed, address]);
 
@@ -299,9 +302,16 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
     (writeError ? getFriendlyErrorMessage(writeError) : null) ||
     (receiptError ? getFriendlyErrorMessage(receiptError) : null);
 
-  const waitForReceipt = async (hash: `0x${string}`) => {
-    if (!publicClient) return;
-    await publicClient.waitForTransactionReceipt({ hash });
+  const waitForReceipt = async (hash: `0x${string}`, step = 'Transaction') => {
+    if (!publicClient) {
+      throw new Error(
+        `Public client unavailable while waiting for ${step} confirmation.`,
+      );
+    }
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    if (receipt.status !== 'success') {
+      throw new Error(`${step} transaction reverted on-chain.`);
+    }
   };
 
   // 1-click helper: mint (if needed) -> approve (if needed) -> wrap USDCMock -> cUSDCMock
@@ -345,7 +355,7 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
           functionName: 'mint',
           args: [address, deficit],
         });
-        await waitForReceipt(mintHash);
+        await waitForReceipt(mintHash, 'USDCMock mint');
       }
 
       const currentAllowance = usdcAllowance ?? 0n;
@@ -357,7 +367,7 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
           functionName: 'approve',
           args: [cUsdcAddress, units],
         });
-        await waitForReceipt(approveHash);
+        await waitForReceipt(approveHash, 'USDCMock approve');
       }
 
       setWrapStatus(`3/3 Wrapping ${formatUnits(units, 6)} USDCMock into cUSDCMock...`);
@@ -367,7 +377,7 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
         functionName: 'wrap',
         args: [address, units],
       });
-      await waitForReceipt(wrapHash);
+      await waitForReceipt(wrapHash, 'cUSDCMock wrap');
 
       setWrapStatus(null);
       setActionSuccess(
