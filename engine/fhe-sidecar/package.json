@@ -1,0 +1,22 @@
+{
+  "name": "fhe-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Node/TS FHE encryption sidecar using @zama-fhe/relayer-sdk for BSC Testnet",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "tsx --test src/index.test.ts"
+  },
+  "dependencies": {
+    "@zama-fhe/relayer-sdk": "^0.4.5",
+    "ethers": "^6.15.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

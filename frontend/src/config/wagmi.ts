@@ -1,27 +1,15 @@
 import { http, createConfig } from 'wagmi';
-import { defineChain } from 'viem';
+import { bscTestnet } from 'wagmi/chains';
 import { injected } from 'wagmi/connectors';
 
-export const anvilLocal = defineChain({
-  id: 31337,
-  name: 'Anvil Localhost',
-  nativeCurrency: {
-    decimals: 18,
-    name: 'Ether',
-    symbol: 'ETH',
-  },
-  rpcUrls: {
-    default: { http: ['http://127.0.0.1:8545'] },
-  },
-});
+export const BSC_TESTNET_RPC_URL =
+  import.meta.env.VITE_BSC_TESTNET_RPC_URL ||
+  'https://data-seed-prebsc-1-s1.binance.org:8545';
 
 export const wagmiConfig = createConfig({
-  chains: [anvilLocal],
-  connectors: [
-    injected(),
-  ],
+  chains: [bscTestnet],
+  connectors: [injected()],
   transports: {
-    [anvilLocal.id]: http('http://127.0.0.1:8545'),
+    [bscTestnet.id]: http(BSC_TESTNET_RPC_URL),
   },
 });
-

@@ -74,7 +74,7 @@ func (ws *WebhookServer) HandleStripeWebhook(w http.ResponseWriter, r *http.Requ
 				if poolHex, ok := invoice.Metadata[key]; ok && common.IsHexAddress(poolHex) {
 					poolAddr := common.HexToAddress(poolHex)
 					ws.store.AddRevenueForPool(poolAddr, amountPaidCents)
-					log.Printf("[Webhook] Recorded $%0.2f directly for pool %s (via metadata '%s')", float64(amountPaidCents)/100.0, poolAddr.Hex(), key)
+					log.Printf("[Webhook] Recorded encrypted-bound revenue event for pool %s (via metadata '%s')", poolAddr.Hex(), key)
 					w.WriteHeader(http.StatusOK)
 					return
 				}
@@ -87,14 +87,14 @@ func (ws *WebhookServer) HandleStripeWebhook(w http.ResponseWriter, r *http.Requ
 			if common.IsHexAddress(custID) {
 				poolAddr := common.HexToAddress(custID)
 				ws.store.AddRevenueForPool(poolAddr, amountPaidCents)
-				log.Printf("[Webhook] Recorded $%0.2f for pool %s (via customer hex address)", float64(amountPaidCents)/100.0, poolAddr.Hex())
+				log.Printf("[Webhook] Recorded encrypted-bound revenue event for pool %s (via customer hex address)", poolAddr.Hex())
 				w.WriteHeader(http.StatusOK)
 				return
 			}
 
 			ok := ws.store.AddRevenue(custID, amountPaidCents)
 			if ok {
-				log.Printf("[Webhook] Recorded $%0.2f for Stripe Customer %s", float64(amountPaidCents)/100.0, custID)
+				log.Printf("[Webhook] Recorded encrypted-bound revenue event for Stripe Customer %s", custID)
 			} else {
 				log.Printf("[Webhook] Unrecognized Stripe Customer %s (no pool registered)", custID)
 			}
