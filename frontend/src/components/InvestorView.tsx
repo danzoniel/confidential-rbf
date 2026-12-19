@@ -1,26 +1,40 @@
 import React, { useState } from 'react';
-import { useAccount, useReadContract, useWriteContract, useWaitForTransactionReceipt } from 'wagmi';
+import {
+  useAccount,
+  usePublicClient,
+  useReadContract,
+  useWriteContract,
+  useWaitForTransactionReceipt,
+} from 'wagmi';
 import { formatUnits, parseUnits } from 'viem';
-import { 
-  TrendingUp, 
-  DollarSign, 
-  Award, 
-  Flame, 
+import {
+  TrendingUp,
+  DollarSign,
+  Award,
   RefreshCw,
   CheckCircle2,
   Clock,
   Layers,
-  Send,
-  Sparkles,
-  Target,
-  ArrowUpRight,
-  Percent,
+  Shield,
+  Lock,
+  Unlock,
+  KeyRound,
   AlertTriangle,
-  AlertCircle
+  ArrowRightLeft,
 } from 'lucide-react';
-import { CONTRACT_ADDRESSES, RBF_POOL_ABI, ERC20_ABI, FACTORY_ABI } from '../config/contracts';
+import {
+  CONTRACT_ADDRESSES,
+  ConfidentialRBFPoolABI,
+  USDCMockABI,
+  cUSDCMockABI,
+  isConfiguredAddress,
+} from '../config/contracts';
+import { useFhevm } from '../hooks/useFhevm';
 
-const POOL_STATES = ['Funding', 'Active', 'Completed', 'Failed', 'Defaulted'];
+const POOL_STATES = ['Funding', 'Active', 'Completed'] as const;
+const UINT64_MAX = 0xffffffffffffffffn;
+const ZERO_HANDLE =
+  '0x0000000000000000000000000000000000000000000000000000000000000000' as `0x${string}`;
 
 interface InvestorViewProps {
   selectedPool: `0x${string}`;
@@ -29,384 +43,520 @@ interface InvestorViewProps {
   onRefreshPools: () => void;
 }
 
+interface MaskedValueProps {
+  handle?: `0x${string}`;
+  decryptedMap: Record<string, bigint | boolean | `0x${string}`>;
+  suffix?: string;
+  className?: string;
+}
+
+const MaskedValue: React.FC<MaskedValueProps> = ({
+  handle,
+  decryptedMap,
+  suffix = 'cUSDC',
+  className = 'text-xl font-bold font-mono text-white mt-1 block',
+}) => {
+  const isZero = !handle || handle.toLowerCase() === ZERO_HANDLE;
+  const rawValue = handle ? decryptedMap[handle] : undefined;
+  const hasDecrypted = rawValue !== undefined;
+
+  const tooltip = isZero
+    ? 'Uninitialized handle (0x000...000)'
+    : `Encrypted handle: ${handle}${hasDecrypted ? '' : ' — click Decrypt via EIP-712'}`;
+
+  if (hasDecrypted && typeof rawValue === 'bigint') {
+    const formatted = Number(formatUnits(rawValue, 6)).toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 6,
+    });
+    return (
+      <span className={className} title={tooltip}>
+        {formatted} {suffix}
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={`${className} cursor-help inline-flex items-center space-x-1.5`}
+      title={tooltip}
+    >
+      <span>••••••</span>
+      <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+    </span>
+  );
+};
+
 export const InvestorView: React.FC<InvestorViewProps> = ({
   selectedPool,
   onSelectPool,
   availablePools,
-  onRefreshPools
+  onRefreshPools,
 }) => {
   const { address, isConnected } = useAccount();
+  const publicClient = usePublicClient();
+  const fhevm = useFhevm();
+
   const [investAmount, setInvestAmount] = useState('1000');
+  const [wrapAmount, setWrapAmount] = useState('5000');
+  const [wrapStatus, setWrapStatus] = useState<string | null>(null);
+  const [isWrapping, setIsWrapping] = useState(false);
+  const [isEncrypting, setIsEncrypting] = useState(false);
+  const [isDecryptingPosition, setIsDecryptingPosition] = useState(false);
+  const [isDecryptingBalance, setIsDecryptingBalance] = useState(false);
+  const [decryptedValues, setDecryptedValues] = useState<
+    Record<string, bigint | boolean | `0x${string}`>
+  >({});
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  // Webhook Simulator State inside UI
-  const [simTargetPool, setSimTargetPool] = useState<string>('');
-  const [simCents, setSimCents] = useState('2000000'); // $20k
-  const [simStatus, setSimStatus] = useState<string | null>(null);
-  const [isSimulating, setIsSimulating] = useState(false);
+  const poolConfigured = isConfiguredAddress(selectedPool);
 
-  const effectiveSimPool = (simTargetPool || selectedPool) as `0x${string}`;
-
-  // Contract state reads from currently selected pool
-  const { data: poolName, refetch: refetchName } = useReadContract({
-    address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'name',
-  });
-
-  const { data: poolSymbol, refetch: refetchSymbol } = useReadContract({
-    address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'symbol',
-  });
-
+  // Public pool parameters
   const { data: stateIndex, refetch: refetchState } = useReadContract({
     address: selectedPool,
-    abi: RBF_POOL_ABI,
+    abi: ConfidentialRBFPoolABI,
     functionName: 'state',
+    query: { enabled: poolConfigured },
   });
 
   const { data: fundingGoal, refetch: refetchGoal } = useReadContract({
     address: selectedPool,
-    abi: RBF_POOL_ABI,
+    abi: ConfidentialRBFPoolABI,
     functionName: 'fundingGoal',
+    query: { enabled: poolConfigured },
   });
 
-  const { data: totalFunded, refetch: refetchFunded } = useReadContract({
+  const { data: revenueShareBps } = useReadContract({
     address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'totalFunded',
+    abi: ConfidentialRBFPoolABI,
+    functionName: 'revenueShareBps',
+    query: { enabled: poolConfigured },
   });
 
-  const { data: repaymentCap, refetch: refetchCap } = useReadContract({
+  const { data: repaymentMultiplierBps } = useReadContract({
     address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'repaymentCap',
+    abi: ConfidentialRBFPoolABI,
+    functionName: 'REPAYMENT_MULTIPLIER_BPS',
+    query: { enabled: poolConfigured },
   });
 
-  const { data: totalRepaid, refetch: refetchRepaid } = useReadContract({
+  const { data: servicingFeeBps } = useReadContract({
     address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'totalRepaid',
+    abi: ConfidentialRBFPoolABI,
+    functionName: 'platformServicingFeeBps',
+    query: { enabled: poolConfigured },
   });
 
-  const { data: userTokens, refetch: refetchUserTokens } = useReadContract({
+  const { data: poolCusdcAddress } = useReadContract({
     address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'balanceOf',
+    abi: ConfidentialRBFPoolABI,
+    functionName: 'cUSDC',
+    query: { enabled: poolConfigured },
+  });
+
+  const cUsdcAddress = (
+    poolCusdcAddress && isConfiguredAddress(poolCusdcAddress)
+      ? poolCusdcAddress
+      : CONTRACT_ADDRESSES.CUSDC_MOCK
+  ) as `0x${string}`;
+  const usdcAddress = CONTRACT_ADDRESSES.USDC_MOCK;
+  const cUsdcConfigured = isConfiguredAddress(cUsdcAddress);
+  const usdcConfigured = isConfiguredAddress(usdcAddress);
+
+  // Confidential investor position handles
+  const { data: myPosition, refetch: refetchPosition } = useReadContract({
+    address: selectedPool,
+    abi: ConfidentialRBFPoolABI,
+    functionName: 'getMyPosition',
     args: address ? [address] : undefined,
+    query: { enabled: poolConfigured && Boolean(address) },
   });
 
-  const { data: pendingRoyalty, refetch: refetchPending } = useReadContract({
-    address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'getPendingRoyalty',
-    args: address ? [address] : undefined,
+  // cUSDCMock operator authorization & confidential balance
+  const { data: isOperator, refetch: refetchOperator } = useReadContract({
+    address: cUsdcAddress,
+    abi: cUSDCMockABI,
+    functionName: 'isOperator',
+    args: address && poolConfigured ? [address, selectedPool] : undefined,
+    query: { enabled: cUsdcConfigured && poolConfigured && Boolean(address) },
   });
 
-  const { data: allowance, refetch: refetchAllowance } = useReadContract({
-    address: CONTRACT_ADDRESSES.USDC,
-    abi: ERC20_ABI,
-    functionName: 'allowance',
-    args: address ? [address, selectedPool] : undefined,
-  });
+  const { data: cUsdcBalanceHandle, refetch: refetchCusdcBalance } =
+    useReadContract({
+      address: cUsdcAddress,
+      abi: cUSDCMockABI,
+      functionName: 'confidentialBalanceOf',
+      args: address ? [address] : undefined,
+      query: { enabled: cUsdcConfigured && Boolean(address) },
+    });
 
-  const { data: deadline, refetch: refetchDeadline } = useReadContract({
-    address: selectedPool,
-    abi: RBF_POOL_ABI,
-    functionName: 'deadline',
-  });
-
+  // Public USDCMock balance & allowance for 1-click mint/approve/wrap
   const { data: usdcBalance, refetch: refetchUsdcBalance } = useReadContract({
-    address: CONTRACT_ADDRESSES.USDC,
-    abi: ERC20_ABI,
+    address: usdcAddress,
+    abi: USDCMockABI,
     functionName: 'balanceOf',
     args: address ? [address] : undefined,
+    query: { enabled: usdcConfigured && Boolean(address) },
   });
 
-  // Action error state for user feedback
-  const [actionError, setActionError] = useState<string | null>(null);
+  const { data: usdcAllowance, refetch: refetchUsdcAllowance } =
+    useReadContract({
+      address: usdcAddress,
+      abi: USDCMockABI,
+      functionName: 'allowance',
+      args: address && cUsdcConfigured ? [address, cUsdcAddress] : undefined,
+      query: { enabled: usdcConfigured && cUsdcConfigured && Boolean(address) },
+    });
 
-  // Contract writes
-  const { 
-    writeContract, 
-    writeContractAsync, 
-    data: txHash, 
-    isPending, 
-    error: writeError, 
-    reset: resetWrite 
+  const {
+    writeContractAsync,
+    data: txHash,
+    isPending,
+    error: writeError,
+    reset: resetWrite,
   } = useWriteContract();
-  const { 
-    isLoading: isConfirming, 
-    isSuccess: isConfirmed, 
-    isError: isReceiptError, 
-    error: receiptError 
+  const {
+    isLoading: isConfirming,
+    isSuccess: isConfirmed,
+    error: receiptError,
   } = useWaitForTransactionReceipt({ hash: txHash });
 
-  // Refresh data after transactions or pool switch
   const refreshAll = () => {
-    refetchName();
-    refetchSymbol();
     refetchState();
     refetchGoal();
-    refetchFunded();
-    refetchRepaid();
-    refetchUserTokens();
-    refetchPending();
-    refetchAllowance();
-    refetchDeadline();
+    refetchPosition();
+    refetchOperator();
+    refetchCusdcBalance();
     refetchUsdcBalance();
+    refetchUsdcAllowance();
   };
 
   React.useEffect(() => {
     setActionError(null);
+    setActionSuccess(null);
     refreshAll();
-  }, [selectedPool, isConfirmed]);
+  }, [selectedPool, isConfirmed, address]);
 
-  const stateStr = stateIndex !== undefined ? POOL_STATES[stateIndex] : 'Loading';
-  const goalNum = fundingGoal ? Number(formatUnits(fundingGoal, 6)) : 100000;
-  const fundedNum = totalFunded ? Number(formatUnits(totalFunded, 6)) : 0;
-  const capNum = repaymentCap ? Number(formatUnits(repaymentCap, 6)) : 130000;
-  const repaidNum = totalRepaid ? Number(formatUnits(totalRepaid, 6)) : 0;
-  const remainingToFund = Math.max(0, goalNum - fundedNum);
+  const principalHandle = myPosition?.[0];
+  const capHandle = myPosition?.[1];
+  const claimableHandle = myPosition?.[2];
+  const claimedHandle = myPosition?.[3];
 
-  const fundedPercent = Math.min(100, (fundedNum / (goalNum || 1)) * 100);
-  const repaidPercent = Math.min(100, (repaidNum / (capNum || 1)) * 100);
-
-  const pendingRoyaltyStr = pendingRoyalty ? formatUnits(pendingRoyalty, 6) : '0';
-  const userTokensStr = userTokens ? formatUnits(userTokens, 6) : '0';
-  const userTokensNum = Number(userTokensStr);
-  const pendingRoyaltyNum = Number(pendingRoyaltyStr);
-
-  // Return & Payback Calculations based specifically on this contract
-  const capMultiple = goalNum > 0 ? (capNum / goalNum) : 1.30;
-  const capBps = goalNum > 0 ? Math.round((capNum / goalNum) * 10000) : 13000;
+  const stateStr =
+    stateIndex !== undefined ? POOL_STATES[stateIndex] ?? 'Unknown' : 'Loading';
+  const goalNum = fundingGoal ? Number(formatUnits(fundingGoal, 6)) : 0;
+  const multiplierBpsNum = repaymentMultiplierBps
+    ? Number(repaymentMultiplierBps)
+    : 13000;
+  const capMultiple = multiplierBpsNum / 10000;
   const netRoiPercent = (capMultiple - 1) * 100;
-  const poolSharePercent = fundedNum > 0 
-    ? (userTokensNum / fundedNum) * 100 
-    : (goalNum > 0 ? (userTokensNum / goalNum) * 100 : 0);
+  const revenueSharePct = revenueShareBps
+    ? Number(revenueShareBps) / 100
+    : 0;
+  const servicingFeePct = servicingFeeBps
+    ? Number(servicingFeeBps) / 100
+    : 0;
 
-  // Investor personal payout targets
-  const userTargetCap = userTokensNum * capMultiple;
-  const userNetProfitTarget = userTargetCap - userTokensNum;
-
-  // Investor personal cumulative payback to date:
-  const userTotalRepaidShare = repaidNum * (poolSharePercent / 100);
-  const userPaybackPercent = userTargetCap > 0 ? Math.min(100, (userTotalRepaidShare / userTargetCap) * 100) : 0;
-  const userRemainingToCap = Math.max(0, userTargetCap - userTotalRepaidShare);
-
-  // Live calculator for deposit input
+  const usdcBalanceNum = usdcBalance ? Number(formatUnits(usdcBalance, 6)) : 0;
   const investInputVal = Number(investAmount) || 0;
   const investTargetReturn = investInputVal * capMultiple;
   const investNetProfit = investTargetReturn - investInputVal;
 
-  const needsApproval = allowance !== undefined && parseUnits(investAmount || '0', 6) > allowance;
-
-  const getFriendlyErrorMessage = (err: any): string => {
+  const getFriendlyErrorMessage = (err: unknown): string => {
     if (!err) return 'Transaction failed. Please try again.';
-    const rawMsg = err.shortMessage || err.details || err.message || '';
-    if (rawMsg.includes('User rejected') || rawMsg.includes('User denied') || rawMsg.includes('rejected the request')) {
-      return 'Transaction was rejected in your wallet.';
-    }
-    if (rawMsg.includes('Exceeds funding goal')) {
-      return `Contribution exceeds remaining pool capacity. The maximum needed to close this pool is $${remainingToFund.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC.`;
+    const e = err as { shortMessage?: string; details?: string; message?: string };
+    const rawMsg = e.shortMessage || e.details || e.message || '';
+    if (
+      rawMsg.includes('User rejected') ||
+      rawMsg.includes('User denied') ||
+      rawMsg.includes('rejected the request')
+    ) {
+      return 'Request was rejected in your wallet.';
     }
     if (rawMsg.includes('Pool not in funding')) {
-      return 'This pool is no longer in the funding stage.';
+      return 'This pool is no longer in the Funding state.';
     }
-    if (rawMsg.includes('Deadline passed')) {
-      return 'The funding deadline for this pool has passed.';
+    if (rawMsg.includes('Max investors reached')) {
+      return 'This pool has reached its maximum investor count (100).';
     }
-    if (rawMsg.includes('Amount must be > 0')) {
-      return 'Contribution amount must be greater than zero.';
+    if (rawMsg.includes('No position')) {
+      return 'You do not have an active position in this pool yet.';
     }
-    if (rawMsg.includes('ERC20InsufficientBalance') || rawMsg.includes('transfer amount exceeds balance')) {
-      return 'Insufficient USDC balance in your wallet to complete this contribution.';
+    if (rawMsg.includes('ERC20InsufficientBalance')) {
+      return 'Insufficient USDCMock balance.';
     }
-    if (rawMsg.includes('ERC20InsufficientAllowance') || rawMsg.includes('insufficient allowance')) {
-      return 'USDC allowance is insufficient. Please approve USDC first.';
+    if (e.shortMessage) {
+      return e.shortMessage;
     }
-    if (err.shortMessage) {
-      return err.shortMessage;
-    }
-    return rawMsg ? rawMsg.split('\n')[0].slice(0, 180) : 'Transaction failed. Please check the contract requirements and try again.';
+    return rawMsg
+      ? rawMsg.split('\n')[0].slice(0, 200)
+      : 'Operation failed. Please check your wallet and network (BSC Testnet).';
   };
 
-  const displayError = actionError || (writeError ? getFriendlyErrorMessage(writeError) : null) || (receiptError ? getFriendlyErrorMessage(receiptError) : null);
+  const displayError =
+    actionError ||
+    (writeError ? getFriendlyErrorMessage(writeError) : null) ||
+    (receiptError ? getFriendlyErrorMessage(receiptError) : null);
 
-  const handleApprove = async () => {
+  const waitForReceipt = async (hash: `0x${string}`) => {
+    if (!publicClient) return;
+    await publicClient.waitForTransactionReceipt({ hash });
+  };
+
+  // 1-click helper: mint (if needed) -> approve (if needed) -> wrap USDCMock -> cUSDCMock
+  const handleOneClickWrap = async () => {
     setActionError(null);
+    setActionSuccess(null);
     resetWrite();
-    if (!isConnected) {
-      setActionError('Please connect your Web3 wallet first.');
+
+    if (!isConnected || !address) {
+      setActionError('Connect your wallet on BSC Testnet first.');
       return;
     }
+    if (!usdcConfigured || !cUsdcConfigured) {
+      setActionError(
+        'Set VITE_USDC_MOCK_ADDRESS and VITE_CUSDC_MOCK_ADDRESS in your frontend .env first.',
+      );
+      return;
+    }
+
+    let units: bigint;
     try {
-      await writeContractAsync({
-        address: CONTRACT_ADDRESSES.USDC,
-        abi: ERC20_ABI,
-        functionName: 'approve',
-        args: [selectedPool, parseUnits('1000000', 6)],
+      units = parseUnits(wrapAmount || '0', 6);
+    } catch {
+      setActionError('Enter a valid USDC amount (up to 6 decimals).');
+      return;
+    }
+    if (units <= 0n || units > UINT64_MAX) {
+      setActionError('Wrap amount must be greater than 0 and fit within uint64.');
+      return;
+    }
+
+    setIsWrapping(true);
+    try {
+      const currentBal = usdcBalance ?? 0n;
+      if (currentBal < units) {
+        const deficit = units - currentBal;
+        setWrapStatus(`1/3 Minting ${formatUnits(deficit, 6)} USDCMock...`);
+        const mintHash = await writeContractAsync({
+          address: usdcAddress,
+          abi: USDCMockABI,
+          functionName: 'mint',
+          args: [address, deficit],
+        });
+        await waitForReceipt(mintHash);
+      }
+
+      const currentAllowance = usdcAllowance ?? 0n;
+      if (currentAllowance < units) {
+        setWrapStatus(`2/3 Approving ${formatUnits(units, 6)} USDCMock...`);
+        const approveHash = await writeContractAsync({
+          address: usdcAddress,
+          abi: USDCMockABI,
+          functionName: 'approve',
+          args: [cUsdcAddress, units],
+        });
+        await waitForReceipt(approveHash);
+      }
+
+      setWrapStatus(`3/3 Wrapping ${formatUnits(units, 6)} USDCMock into cUSDCMock...`);
+      const wrapHash = await writeContractAsync({
+        address: cUsdcAddress,
+        abi: cUSDCMockABI,
+        functionName: 'wrap',
+        args: [address, units],
       });
-    } catch (err: any) {
-      console.error('Approval failed:', err);
+      await waitForReceipt(wrapHash);
+
+      setWrapStatus(null);
+      setActionSuccess(
+        `Wrapped ${Number(formatUnits(units, 6)).toLocaleString()} USDCMock into confidential cUSDCMock!`,
+      );
+      refreshAll();
+    } catch (err) {
+      console.error('Wrap flow failed:', err);
+      setWrapStatus(null);
+      setActionError(getFriendlyErrorMessage(err));
+    } finally {
+      setIsWrapping(false);
+    }
+  };
+
+  const handleSetOperator = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    resetWrite();
+
+    if (!isConnected || !address) {
+      setActionError('Connect your wallet on BSC Testnet first.');
+      return;
+    }
+    if (!cUsdcConfigured || !poolConfigured) {
+      setActionError('Pool or cUSDCMock address is not configured.');
+      return;
+    }
+
+    try {
+      const until = Math.floor(Date.now() / 1000) + 30 * 86400; // 30 days
+      await writeContractAsync({
+        address: cUsdcAddress,
+        abi: cUSDCMockABI,
+        functionName: 'setOperator',
+        args: [selectedPool, until],
+      });
+      setActionSuccess('Authorized pool as ERC-7984 operator for 30 days.');
+    } catch (err) {
+      console.error('setOperator failed:', err);
       setActionError(getFriendlyErrorMessage(err));
     }
   };
 
   const handleInvest = async () => {
     setActionError(null);
+    setActionSuccess(null);
     resetWrite();
 
-    if (!isConnected) {
-      setActionError('Please connect your Web3 wallet first.');
+    if (!isConnected || !address) {
+      setActionError('Connect your wallet on BSC Testnet first.');
+      return;
+    }
+    if (!poolConfigured) {
+      setActionError('Set VITE_DEFAULT_POOL_ADDRESS or select a deployed pool.');
       return;
     }
     if (stateIndex !== 0) {
-      setActionError(`Cannot contribute: this pool is currently in "${stateStr}" state and is closed to new funding.`);
-      return;
-    }
-    if (deadline && Number(deadline) <= Math.floor(Date.now() / 1000)) {
-      setActionError('Cannot contribute: the funding deadline for this pool has expired.');
-      return;
-    }
-    if (investInputVal <= 0) {
-      setActionError('Please enter a valid contribution amount greater than 0 USDC.');
-      return;
-    }
-    if (remainingToFund <= 0) {
-      setActionError('This pool is already 100% funded! Crowdfunding is complete.');
-      return;
-    }
-    if (investInputVal > remainingToFund) {
       setActionError(
-        `Contribution of $${investInputVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC exceeds the remaining capacity ($${remainingToFund.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC) needed to close this pool. Please enter an amount up to $${remainingToFund.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC.`
+        `This pool is currently in "${stateStr}" state and closed to new investments.`,
       );
       return;
     }
-    if (usdcBalance !== undefined && parseUnits(investAmount || '0', 6) > usdcBalance) {
-      const balStr = Number(formatUnits(usdcBalance, 6)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-      setActionError(`Insufficient funds: your wallet holds $${balStr} USDC, which is less than the requested contribution of $${investInputVal.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC.`);
+    if (!isOperator) {
+      setActionError(
+        'Authorize this pool as an ERC-7984 operator before investing cUSDC.',
+      );
       return;
     }
 
+    let amountUnits: bigint;
     try {
+      amountUnits = parseUnits(investAmount || '0', 6);
+    } catch {
+      setActionError('Enter a valid cUSDC amount (up to 6 decimals).');
+      return;
+    }
+    if (amountUnits <= 0n || amountUnits > UINT64_MAX) {
+      setActionError('Investment amount must be greater than 0 and fit within uint64.');
+      return;
+    }
+
+    setIsEncrypting(true);
+    try {
+      const { handle, inputProof } = await fhevm.encryptAmount(
+        selectedPool,
+        address,
+        amountUnits,
+      );
+      setIsEncrypting(false);
+
       await writeContractAsync({
         address: selectedPool,
-        abi: RBF_POOL_ABI,
+        abi: ConfidentialRBFPoolABI,
         functionName: 'invest',
-        args: [parseUnits(investAmount, 6)],
+        args: [handle, inputProof],
       });
-    } catch (err: any) {
-      console.error('Contribution failed:', err);
+      setActionSuccess('Encrypted investment submitted to BSC Testnet.');
+    } catch (err) {
+      console.error('Confidential invest failed:', err);
       setActionError(getFriendlyErrorMessage(err));
-    }
-  };
-
-  const handleClaim = async () => {
-    setActionError(null);
-    resetWrite();
-    try {
-      await writeContractAsync({
-        address: selectedPool,
-        abi: RBF_POOL_ABI,
-        functionName: 'claimRoyalty',
-      });
-    } catch (err: any) {
-      console.error('Claim royalty failed:', err);
-      setActionError(getFriendlyErrorMessage(err));
-    }
-  };
-
-  const handleFinalBurn = async () => {
-    setActionError(null);
-    resetWrite();
-    try {
-      await writeContractAsync({
-        address: selectedPool,
-        abi: RBF_POOL_ABI,
-        functionName: 'claimFinalAndBurn',
-      });
-    } catch (err: any) {
-      console.error('Final settlement failed:', err);
-      setActionError(getFriendlyErrorMessage(err));
-    }
-  };
-
-  // Simulate Stripe Webhook from browser directly to Oracle HTTP endpoint
-  const handleSimulateWebhook = async () => {
-    setIsSimulating(true);
-    setSimStatus('Sending webhook to Oracle...');
-    try {
-      const targetPool = effectiveSimPool;
-      const now = Math.floor(Date.now() / 1000);
-      const amountPaid = parseInt(simCents, 10) || 2000000;
-      const payload = JSON.stringify({
-        id: `evt_test_${now}`,
-        object: 'event',
-        api_version: '2024-04-10',
-        type: 'invoice.payment_succeeded',
-        created: now,
-        data: {
-          object: {
-            id: `in_test_${now}`,
-            object: 'invoice',
-            amount_paid: amountPaid,
-            currency: 'usd',
-            customer: targetPool,
-            metadata: {
-              pool_address: targetPool,
-            },
-            status: 'paid',
-          },
-        },
-      });
-
-      // Compute HMAC-SHA256 in browser Web Crypto API
-      const secret = 'whsec_test_secret_for_local_testing';
-      const enc = new TextEncoder();
-      const key = await window.crypto.subtle.importKey(
-        'raw',
-        enc.encode(secret),
-        { name: 'HMAC', hash: 'SHA-256' },
-        false,
-        ['sign']
-      );
-      const signedData = `${now}.${payload}`;
-      const sigBuf = await window.crypto.subtle.sign('HMAC', key, enc.encode(signedData));
-      const sigHex = Array.from(new Uint8Array(sigBuf))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-      const sigHeader = `t=${now},v1=${sigHex}`;
-
-      const res = await fetch('http://localhost:8080/webhooks/stripe', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Stripe-Signature': sigHeader,
-        },
-        body: payload,
-      });
-
-      if (res.ok) {
-        setSimStatus(`Recorded $${(amountPaid / 100).toLocaleString()} revenue for pool ${targetPool.slice(0, 6)}...${targetPool.slice(-4)}! Oracle will settle on Anvil in ~5-10s.`);
-        setTimeout(() => refreshAll(), 6000);
-        setTimeout(() => refreshAll(), 11000);
-      } else {
-        const text = await res.text();
-        setSimStatus(`Oracle Error: ${res.status} ${text}`);
-      }
-    } catch (err: any) {
-      setSimStatus(`Failed to connect to Oracle: ${err.message}. Is go run cmd/oracle/main.go running?`);
     } finally {
-      setIsSimulating(false);
+      setIsEncrypting(false);
     }
   };
+
+  const handleClaimYield = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    resetWrite();
+
+    if (!isConnected) {
+      setActionError('Connect your wallet on BSC Testnet first.');
+      return;
+    }
+
+    try {
+      await writeContractAsync({
+        address: selectedPool,
+        abi: ConfidentialRBFPoolABI,
+        functionName: 'claimYield',
+      });
+      setActionSuccess('Claim transaction submitted (branchless encrypted transfer).');
+    } catch (err) {
+      console.error('Claim yield failed:', err);
+      setActionError(getFriendlyErrorMessage(err));
+    }
+  };
+
+  const handleDecryptPosition = async () => {
+    setActionError(null);
+    if (!isConnected || !address) {
+      setActionError('Connect your wallet to sign the EIP-712 decryption request.');
+      return;
+    }
+    if (!myPosition) {
+      setActionError('No encrypted position handles loaded yet.');
+      return;
+    }
+
+    setIsDecryptingPosition(true);
+    try {
+      const decrypted = await fhevm.decryptUserHandles(selectedPool, [
+        myPosition[0],
+        myPosition[1],
+        myPosition[2],
+        myPosition[3],
+      ]);
+      setDecryptedValues((prev) => ({ ...prev, ...decrypted }));
+    } catch (err) {
+      console.error('Position decrypt failed:', err);
+      setActionError(getFriendlyErrorMessage(err));
+    } finally {
+      setIsDecryptingPosition(false);
+    }
+  };
+
+  const handleDecryptCusdcBalance = async () => {
+    setActionError(null);
+    if (!isConnected || !address) {
+      setActionError('Connect your wallet to sign the EIP-712 decryption request.');
+      return;
+    }
+    if (!cUsdcBalanceHandle) {
+      setActionError('No encrypted cUSDC balance handle loaded yet.');
+      return;
+    }
+
+    setIsDecryptingBalance(true);
+    try {
+      const decrypted = await fhevm.decryptUserHandles(cUsdcAddress, [
+        cUsdcBalanceHandle,
+      ]);
+      setDecryptedValues((prev) => ({ ...prev, ...decrypted }));
+    } catch (err) {
+      console.error('Balance decrypt failed:', err);
+      setActionError(getFriendlyErrorMessage(err));
+    } finally {
+      setIsDecryptingBalance(false);
+    }
+  };
+
+  const isBusy = isPending || isConfirming || isEncrypting || isWrapping;
 
   return (
     <div className="space-y-8">
-      {/* Pool Selector & Quick Controls */}
+      {/* Pool Selector & FHE Status Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl bg-navy-900 border border-slate-800">
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-3 flex-wrap gap-y-2">
           <Layers className="w-5 h-5 text-brand-400" />
           <span className="text-sm font-semibold text-white">Target Pool:</span>
           <select
@@ -416,38 +566,68 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
           >
             {availablePools.map((addr, idx) => (
               <option key={addr} value={addr}>
-                {addr === CONTRACT_ADDRESSES.DEMO_POOL
-                  ? `[Primary Demo] ${addr.slice(0, 6)}...${addr.slice(-4)}`
+                {addr === CONTRACT_ADDRESSES.DEFAULT_POOL
+                  ? `[Default Pool] ${addr.slice(0, 6)}...${addr.slice(-4)}`
                   : `Pool #${idx + 1} (${addr.slice(0, 6)}...${addr.slice(-4)})`}
               </option>
             ))}
           </select>
+
+          <span
+            className={`inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+              fhevm.isReady
+                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                : fhevm.error
+                ? 'bg-red-500/10 text-red-400 border-red-500/30'
+                : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
+            }`}
+            title={fhevm.error || 'Zama Relayer SDK status for BSC Testnet (97)'}
+          >
+            <Shield className="w-3 h-3" />
+            <span>
+              {fhevm.isReady
+                ? 'FHE Ready (BSC 97)'
+                : fhevm.isInitializing
+                ? 'Initializing FHE...'
+                : 'FHE Offline'}
+            </span>
+          </span>
         </div>
 
-        <div className="flex items-center space-x-2">
-          <button
-            onClick={() => {
-              onRefreshPools();
-              refreshAll();
-            }}
-            className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-750 text-slate-300 text-xs font-medium border border-slate-700 transition"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-brand-400" />
-            <span>Sync All Pools</span>
-          </button>
-        </div>
+        <button
+          onClick={() => {
+            onRefreshPools();
+            refreshAll();
+          }}
+          className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-750 text-slate-300 text-xs font-medium border border-slate-700 transition"
+        >
+          <RefreshCw className="w-3.5 h-3.5 text-brand-400" />
+          <span>Sync Pool</span>
+        </button>
       </div>
+
+      {!poolConfigured && (
+        <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start space-x-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <span>
+            No pool address configured. Set <code>VITE_DEFAULT_POOL_ADDRESS</code>,{' '}
+            <code>VITE_FACTORY_ADDRESS</code>, <code>VITE_USDC_MOCK_ADDRESS</code>, and{' '}
+            <code>VITE_CUSDC_MOCK_ADDRESS</code> in <code>frontend/.env</code> for BSC
+            Testnet (Chain ID 97).
+          </span>
+        </div>
+      )}
 
       {/* Pool Header Overview */}
       <div className="relative overflow-hidden rounded-2xl bg-gradient-to-b from-slate-900 via-navy-900 to-navy-950 border border-slate-800 p-6 md:p-8">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center space-x-3">
+            <div className="flex items-center space-x-3 flex-wrap gap-y-2">
               <h1 className="text-2xl md:text-3xl font-bold text-white tracking-tight">
-                {poolName || 'Demo Startup RBF'}
+                Confidential RBF Pool
               </h1>
               <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-slate-800 border border-slate-700 text-slate-300">
-                ${poolSymbol || 'dSTART'}
+                ERC-7984 cUSDC
               </span>
               <span
                 className={`px-3 py-1 text-xs font-semibold rounded-full border ${
@@ -462,401 +642,418 @@ export const InvestorView: React.FC<InvestorViewProps> = ({
               </span>
             </div>
             <p className="mt-2 text-sm text-slate-400 max-w-2xl">
-              Non-dilutive revenue financing contract. Investors receive pro-rata royalties from incoming Stripe revenue until the {capMultiple.toFixed(2)}x cap is reached.
+              End-to-end confidential revenue-based financing on BNB Smart Chain Testnet
+              (97). Principals, repayment caps, yields, and pool totals stay encrypted as{' '}
+              <code>euint64</code> handles.
             </p>
           </div>
 
-          <div className="text-xs font-mono text-slate-400">
-            Pool Address: <span className="text-slate-300">{selectedPool}</span>
+          <div className="text-xs font-mono text-slate-400 space-y-1">
+            <div>
+              Pool: <span className="text-slate-300">{selectedPool}</span>
+            </div>
+            <div>
+              cUSDCMock: <span className="text-slate-300">{cUsdcAddress}</span>
+            </div>
           </div>
         </div>
 
-        {/* Progress Grid */}
-        <div className="mt-8 grid grid-cols-1 md:grid-cols-2 gap-6">
-          {/* Funding Progress Card */}
-          <div className="p-5 rounded-xl bg-slate-800/40 border border-slate-700/50 backdrop-blur">
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-slate-400 font-medium">Crowdfunding Progress</span>
-              <span className="text-white font-mono font-semibold">
-                ${fundedNum.toLocaleString()} / ${goalNum.toLocaleString()} USDC
-              </span>
-            </div>
-            <div className="mt-3 w-full bg-slate-700/40 rounded-full h-3 overflow-hidden">
-              <div
-                className="bg-gradient-to-r from-emerald-500 to-brand-400 h-3 rounded-full transition-all duration-500"
-                style={{ width: `${fundedPercent}%` }}
-              />
-            </div>
-            <div className="mt-2 flex justify-between text-xs text-slate-400">
-              <span>{fundedPercent.toFixed(1)}% Funded</span>
-              <span>Multiple: {capMultiple.toFixed(2)}x ({capBps.toLocaleString()} bps)</span>
-            </div>
+        {/* Public Pool Parameters */}
+        <div className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/50">
+            <span className="text-xs text-slate-400 block">Public Funding Goal</span>
+            <span className="text-xl font-bold font-mono text-white mt-1 block">
+              ${goalNum.toLocaleString(undefined, { maximumFractionDigits: 2 })} cUSDC
+            </span>
           </div>
-
-          {/* Repayment Cap Progress Card */}
-          <div className="p-5 rounded-xl bg-slate-800/40 border border-slate-700/50 backdrop-blur">
-            <div className="flex justify-between items-center text-sm">
-              <span className="text-slate-400 font-medium">Repayment Cap Payback</span>
-              <span className="text-white font-mono font-semibold">
-                ${repaidNum.toLocaleString(undefined, { minimumFractionDigits: 2 })} / ${capNum.toLocaleString()} USDC
-              </span>
-            </div>
-            <div className="mt-3 w-full bg-slate-700/40 rounded-full h-3 overflow-hidden">
-              <div
-                className="bg-gradient-to-r from-blue-500 to-indigo-400 h-3 rounded-full transition-all duration-500"
-                style={{ width: `${repaidPercent}%` }}
-              />
-            </div>
-            <div className="mt-2 flex justify-between text-xs text-slate-400">
-              <span>{repaidPercent.toFixed(2)}% Repaid to Date</span>
-              <span>1% Servicing Fee Deducted</span>
-            </div>
+          <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/50">
+            <span className="text-xs text-slate-400 block">Repayment Cap Multiple</span>
+            <span className="text-xl font-bold font-mono text-brand-400 mt-1 block">
+              {capMultiple.toFixed(2)}x (+{netRoiPercent.toFixed(0)}% ROI)
+            </span>
+          </div>
+          <div className="p-4 rounded-xl bg-slate-800/40 border border-slate-700/50">
+            <span className="text-xs text-slate-400 block">Revenue Share / Servicing Fee</span>
+            <span className="text-xl font-bold font-mono text-indigo-300 mt-1 block">
+              {revenueSharePct.toFixed(2)}% / {servicingFeePct.toFixed(2)}%
+            </span>
           </div>
         </div>
       </div>
 
-      {/* Interactive Simulation & Actions Layout */}
+      {/* Main Content Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* Investor Portfolio & Accrued Royalties */}
+        {/* Left: Encrypted Position & 1-Click Wrapper */}
         <div className="lg:col-span-2 space-y-6">
+          {/* Investor Encrypted Position Card */}
           <div className="rounded-xl bg-navy-900 border border-slate-800 p-6 shadow-xl">
-            <h2 className="text-lg font-bold text-white flex items-center space-x-2">
-              <Award className="w-5 h-5 text-brand-400" />
-              <span>Your Investment & Yield Accumulator</span>
-            </h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <h2 className="text-lg font-bold text-white flex items-center space-x-2">
+                <Award className="w-5 h-5 text-brand-400" />
+                <span>Your Encrypted Position</span>
+              </h2>
 
-            {/* 4-Metric Investor KPI Grid */}
+              <button
+                type="button"
+                onClick={handleDecryptPosition}
+                disabled={
+                  !isConnected ||
+                  !poolConfigured ||
+                  !myPosition ||
+                  isDecryptingPosition
+                }
+                className="inline-flex items-center justify-center space-x-2 px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-800 disabled:text-slate-500 text-white font-semibold text-xs transition"
+              >
+                {isDecryptingPosition ? (
+                  <Clock className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Unlock className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isDecryptingPosition
+                    ? 'Decrypting via EIP-712...'
+                    : 'Decrypt Position (EIP-712)'}
+                </span>
+              </button>
+            </div>
+
             <div className="mt-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-4 rounded-lg bg-slate-800/40 border border-slate-800">
-                <span className="text-xs text-slate-400 block">Your Active Shares</span>
-                <span className="text-xl font-bold font-mono text-white mt-1 block">
-                  {userTokensNum.toLocaleString()} ${poolSymbol || 'dSTART'}
-                </span>
-                <span className="text-[11px] text-slate-500 mt-1 block">
-                  {poolSharePercent.toFixed(1)}% of pool debt claim
-                </span>
+                <span className="text-xs text-slate-400 block">Principal</span>
+                <MaskedValue
+                  handle={principalHandle}
+                  decryptedMap={decryptedValues}
+                  className="text-lg font-bold font-mono text-white mt-1"
+                />
               </div>
 
               <div className="p-4 rounded-lg bg-slate-800/40 border border-slate-800">
-                <span className="text-xs text-slate-400 block">Pending Royalties</span>
-                <span className="text-xl font-bold font-mono text-emerald-400 mt-1 block">
-                  ${pendingRoyaltyNum.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 4 })} USDC
+                <span className="text-xs text-slate-400 block">
+                  Repayment Cap ({capMultiple.toFixed(2)}x)
                 </span>
-                <span className="text-[11px] text-slate-500 mt-1 block">
-                  O(1) continuous dividend
-                </span>
+                <MaskedValue
+                  handle={capHandle}
+                  decryptedMap={decryptedValues}
+                  className="text-lg font-bold font-mono text-indigo-300 mt-1"
+                />
               </div>
 
               <div className="p-4 rounded-lg bg-slate-800/40 border border-slate-800">
-                <span className="text-xs text-slate-400 block">Cap Multiple / ROI</span>
-                <span className="text-xl font-bold font-mono text-brand-400 mt-1 block">
-                  {capMultiple.toFixed(2)}x
-                </span>
-                <span className="text-[11px] text-brand-400/80 mt-1 block font-semibold">
-                  +{netRoiPercent.toFixed(1)}% Fixed Net Return
-                </span>
+                <span className="text-xs text-slate-400 block">Claimable Yield</span>
+                <MaskedValue
+                  handle={claimableHandle}
+                  decryptedMap={decryptedValues}
+                  className="text-lg font-bold font-mono text-emerald-400 mt-1"
+                />
               </div>
 
               <div className="p-4 rounded-lg bg-slate-800/40 border border-slate-800">
-                <span className="text-xs text-slate-400 block">Max Target Payout</span>
-                <span className="text-xl font-bold font-mono text-indigo-300 mt-1 block">
-                  ${userTargetCap.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC
-                </span>
-                <span className="text-[11px] text-slate-500 mt-1 block">
-                  +${userNetProfitTarget.toLocaleString(undefined, { minimumFractionDigits: 2 })} pure profit
-                </span>
+                <span className="text-xs text-slate-400 block">Claimed Yield</span>
+                <MaskedValue
+                  handle={claimedHandle}
+                  decryptedMap={decryptedValues}
+                  className="text-lg font-bold font-mono text-brand-400 mt-1"
+                />
               </div>
             </div>
 
-            {/* Personal Payback Progress to Repayment Cap */}
-            {userTokensNum > 0 && (
-              <div className="mt-4 p-4 rounded-xl bg-slate-800/40 border border-slate-700/60 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
-                  <div className="flex items-center space-x-2">
-                    <Target className="w-4 h-4 text-brand-400" />
-                    <span className="text-xs font-semibold text-white">Your Personal Payback & Return Progress</span>
-                  </div>
-                  <span className="text-xs font-mono text-emerald-400 font-bold">
-                    ${userTotalRepaidShare.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} / ${userTargetCap.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC ({userPaybackPercent.toFixed(1)}% Recovered)
-                  </span>
-                </div>
-
-                <div className="w-full bg-slate-900 rounded-full h-2.5 overflow-hidden border border-slate-800">
-                  <div
-                    className="bg-gradient-to-r from-brand-500 via-emerald-400 to-teal-300 h-2.5 rounded-full transition-all duration-500"
-                    style={{ width: `${Math.min(100, Math.max(0, userPaybackPercent))}%` }}
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-[11px]">
-                  <div className="text-slate-400">
-                    Principal Invested: <span className="font-mono text-slate-200 font-semibold">${userTokensNum.toLocaleString()} USDC</span>
-                  </div>
-                  <div className="text-slate-400">
-                    Target Net Profit: <span className="font-mono text-emerald-400 font-semibold">+${userNetProfitTarget.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDC</span>
-                  </div>
-                  <div className="text-slate-400">
-                    Remaining to Cap: <span className="font-mono text-indigo-300 font-semibold">${userRemainingToCap.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDC</span>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {Number(userTokensStr) === 0 && (
-              <div className="mt-4 p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-start space-x-2.5 text-xs text-amber-300">
-                <Sparkles className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
-                <span>
-                  You currently hold <strong>0 {poolSymbol || 'dSTART'}</strong> shares in this pool. Accrued royalties are distributed pro-rata to token holders. Click <strong>"Faucet (+10k)"</strong> in the top navbar to instantly receive 10,000 shares for testing!
-                </span>
-              </div>
-            )}
+            <p className="mt-4 text-[11px] text-slate-500">
+              Hover over any <code>••••••</code> value to inspect its on-chain{' '}
+              <code>euint64</code> handle. Only your connected wallet holds ACL
+              decryption rights.
+            </p>
 
             <div className="mt-6 flex flex-wrap gap-4">
               <button
-                onClick={handleClaim}
-                disabled={!isConnected || isPending || isConfirming || Number(pendingRoyaltyStr) <= 0}
+                onClick={handleClaimYield}
+                disabled={!isConnected || !poolConfigured || isBusy}
                 className="flex-1 min-w-[200px] inline-flex justify-center items-center space-x-2 px-5 py-3 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:bg-slate-800 disabled:text-slate-600 text-navy-950 font-bold text-sm transition shadow-lg shadow-emerald-500/10 active:scale-95"
               >
                 <DollarSign className="w-4 h-4" />
-                <span>Claim Accrued Royalties</span>
+                <span>Claim Encrypted Yield</span>
               </button>
-
-              {stateIndex === 2 && (
-                <button
-                  onClick={handleFinalBurn}
-                  disabled={!isConnected || isPending || isConfirming || Number(userTokensStr) <= 0}
-                  className="inline-flex justify-center items-center space-x-2 px-5 py-3 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white font-bold text-sm transition"
-                >
-                  <Flame className="w-4 h-4" />
-                  <span>Claim Final Settlement & Burn</span>
-                </button>
-              )}
             </div>
           </div>
 
-          {/* Interactive Webhook Simulator Directly on Screen */}
-          <div className="rounded-xl bg-gradient-to-r from-purple-950/30 via-slate-900 to-indigo-950/30 border border-indigo-500/30 p-6 shadow-xl">
-            <div className="flex items-center space-x-2">
-              <Send className="w-5 h-5 text-indigo-400" />
-              <h2 className="text-lg font-bold text-white">Simulate Live Stripe Revenue Payment</h2>
+          {/* 1-Click USDCMock -> cUSDCMock Wrapper Helper */}
+          <div className="rounded-xl bg-gradient-to-r from-slate-900 via-navy-900 to-indigo-950/30 border border-indigo-500/30 p-6 shadow-xl space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <ArrowRightLeft className="w-5 h-5 text-indigo-400" />
+                <h2 className="text-lg font-bold text-white">
+                  1-Click USDCMock → cUSDCMock Wrapper
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={handleDecryptCusdcBalance}
+                disabled={!isConnected || !cUsdcConfigured || isDecryptingBalance}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs text-slate-200 border border-slate-700 transition"
+              >
+                <Unlock className="w-3.5 h-3.5 text-brand-400" />
+                <span>
+                  {isDecryptingBalance ? 'Decrypting...' : 'Decrypt cUSDC Balance'}
+                </span>
+              </button>
             </div>
-            <p className="text-xs text-slate-400 mt-1">
-              Simulates a startup customer invoice payment on Stripe. Sends an authentic HMAC-SHA256 signed webhook to the Oracle daemon on port 8080.
+
+            <p className="text-xs text-slate-400">
+              Automatically mints any missing testnet <code>USDCMock</code>, approves{' '}
+              <code>cUSDCMock</code>, and calls <code>wrap(to, amount)</code> to receive
+              confidential ERC-7984 tokens.
             </p>
 
-            <div className="mt-4 flex flex-col md:flex-row gap-4 items-stretch md:items-end">
-              <div className="w-full md:w-64">
-                <label className="text-[11px] text-slate-400 block mb-1">Destination Pool</label>
-                <select
-                  value={effectiveSimPool}
-                  onChange={(e) => setSimTargetPool(e.target.value)}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                >
-                  {availablePools.map((addr, idx) => (
-                    <option key={addr} value={addr}>
-                      {addr === selectedPool
-                        ? `(Current) ${addr === CONTRACT_ADDRESSES.DEMO_POOL ? 'Demo Pool' : `Pool #${idx + 1}`} (${addr.slice(0, 6)}...${addr.slice(-4)})`
-                        : addr === CONTRACT_ADDRESSES.DEMO_POOL
-                        ? `[Primary Demo] ${addr.slice(0, 6)}...${addr.slice(-4)}`
-                        : `Pool #${idx + 1} (${addr.slice(0, 6)}...${addr.slice(-4)})`}
-                    </option>
-                  ))}
-                </select>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="p-3.5 rounded-lg bg-slate-800/50 border border-slate-700/60">
+                <span className="text-[11px] text-slate-400 block">
+                  Public USDCMock Balance
+                </span>
+                <span className="text-base font-bold font-mono text-white mt-0.5 block">
+                  {usdcBalanceNum.toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 6,
+                  })}{' '}
+                  USDC
+                </span>
               </div>
-
-              <div className="w-full md:w-64">
-                <label className="text-[11px] text-slate-400 block mb-1">Invoice Payment Amount</label>
-                <select
-                  value={simCents}
-                  onChange={(e) => setSimCents(e.target.value)}
-                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                >
-                  <option value="1000000">$10,000 Revenue ($500 Royalty)</option>
-                  <option value="2000000">$20,000 Revenue ($1,000 Royalty)</option>
-                  <option value="5000000">$50,000 Revenue ($2,500 Royalty)</option>
-                  <option value="10000000">$100,000 Revenue ($5,000 Royalty)</option>
-                </select>
-              </div>
-
-              <div className="w-full md:w-auto">
-                <button
-                  onClick={handleSimulateWebhook}
-                  disabled={isSimulating}
-                  className="w-full md:w-auto px-5 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-600 disabled:opacity-50 text-white font-bold text-sm transition shadow-lg shadow-indigo-500/20 active:scale-95 flex items-center justify-center space-x-2"
-                >
-                  {isSimulating ? <Clock className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                  <span>{isSimulating ? 'Sending...' : 'Trigger Stripe Webhook'}</span>
-                </button>
+              <div className="p-3.5 rounded-lg bg-slate-800/50 border border-slate-700/60">
+                <span className="text-[11px] text-slate-400 block">
+                  Confidential cUSDCMock Balance
+                </span>
+                <MaskedValue
+                  handle={cUsdcBalanceHandle}
+                  decryptedMap={decryptedValues}
+                  className="text-base font-bold font-mono text-emerald-400 mt-0.5"
+                />
               </div>
             </div>
 
-            {simStatus && (
-              <div className="mt-3 p-3 rounded-lg bg-slate-800/80 border border-slate-700 text-xs font-mono text-indigo-300">
-                {simStatus}
+            <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end">
+              <div className="flex-1">
+                <label className="text-[11px] text-slate-400 block mb-1">
+                  Amount to Wrap (USDCMock → cUSDCMock)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={wrapAmount}
+                  onChange={(e) => setWrapAmount(e.target.value)}
+                  className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white font-mono text-sm focus:outline-none focus:border-indigo-500"
+                  placeholder="5000"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleOneClickWrap}
+                disabled={
+                  !isConnected || !usdcConfigured || !cUsdcConfigured || isBusy
+                }
+                className="px-5 py-2.5 rounded-lg bg-indigo-500 hover:bg-indigo-600 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-sm transition active:scale-95"
+              >
+                {isWrapping ? 'Processing...' : 'Mint, Approve & Wrap'}
+              </button>
+            </div>
+
+            {wrapStatus && (
+              <div className="p-3 rounded-lg bg-slate-800/80 border border-slate-700 text-xs font-mono text-indigo-300 flex items-center space-x-2">
+                <Clock className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>{wrapStatus}</span>
               </div>
             )}
           </div>
         </div>
 
-        {/* Invest / Contribute Form */}
-        <div className="rounded-xl bg-navy-900 border border-slate-800 p-6 shadow-xl h-fit">
-          <h2 className="text-lg font-bold text-white flex items-center space-x-2">
-            <TrendingUp className="w-5 h-5 text-brand-400" />
-            <span>Fund This Pool</span>
-          </h2>
-          <p className="text-xs text-slate-400 mt-1">
-            Deposit USDC to fund the startup and receive yield tokens.
-          </p>
+        {/* Right: Operator Authorization & Encrypted Invest Form */}
+        <div className="rounded-xl bg-navy-900 border border-slate-800 p-6 shadow-xl h-fit space-y-5">
+          <div>
+            <h2 className="text-lg font-bold text-white flex items-center space-x-2">
+              <TrendingUp className="w-5 h-5 text-brand-400" />
+              <span>Fund This Pool (Confidential)</span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              Your contribution is encrypted client-side in your browser using Zama fhEVM
+              before reaching BSC Testnet.
+            </p>
+          </div>
 
-          <div className="mt-6 space-y-4">
-            <div>
-              <label className="text-xs font-medium text-slate-300 flex justify-between items-center mb-1">
-                <span>Aporte Amount (USDC)</span>
-                {stateIndex === 0 && remainingToFund > 0 && (
-                  <span className="text-[11px] text-slate-400">
-                    Remaining capacity:{' '}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setInvestAmount(remainingToFund.toString());
-                        setActionError(null);
-                      }}
-                      className="text-brand-400 hover:text-brand-300 font-mono font-medium underline"
-                    >
-                      ${remainingToFund.toLocaleString()} USDC
-                    </button>
-                  </span>
-                )}
-              </label>
-              <div className="relative">
-                <input
-                  type="number"
-                  value={investAmount}
-                  onChange={(e) => {
-                    setInvestAmount(e.target.value);
-                    if (actionError) setActionError(null);
-                  }}
-                  disabled={stateIndex !== 0}
-                  className="w-full bg-slate-800/90 border border-slate-700 rounded-lg px-4 py-2.5 text-white font-mono text-sm focus:outline-none focus:border-brand-500 transition disabled:opacity-50"
-                  placeholder="1000"
-                />
-                <span className="absolute right-3 top-2.5 text-xs font-semibold text-slate-400">
-                  USDC
-                </span>
-              </div>
-
-              {/* Real-time warning if amount exceeds remaining funding goal */}
-              {stateIndex === 0 && investInputVal > remainingToFund && (
-                <div className="mt-2.5 p-3 rounded-lg bg-red-950/40 border border-red-500/40 text-xs text-red-300 flex items-start space-x-2">
-                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                  <div className="flex-1">
-                    <span className="font-semibold block text-red-200">Exceeds Remaining Cap</span>
-                    <span>
-                      Entered <strong>${investInputVal.toLocaleString()} USDC</strong>, but this pool only requires{' '}
-                      <strong>${remainingToFund.toLocaleString()} USDC</strong> to reach its goal.
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setInvestAmount(remainingToFund.toString());
-                        setActionError(null);
-                      }}
-                      className="mt-1 text-xs text-brand-400 hover:text-brand-300 font-semibold underline block"
-                    >
-                      Set to exact remaining (${remainingToFund.toLocaleString()} USDC)
-                    </button>
-                  </div>
-                </div>
-              )}
+          {/* ERC-7984 Operator Status */}
+          <div
+            className={`p-3 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+              isOperator
+                ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-300'
+                : 'bg-amber-950/30 border-amber-500/30 text-amber-300'
+            }`}
+          >
+            <div className="flex items-center space-x-2">
+              <KeyRound className="w-4 h-4 shrink-0" />
+              <span>
+                {isOperator
+                  ? 'Pool authorized as ERC-7984 operator'
+                  : 'Pool needs ERC-7984 operator approval'}
+              </span>
             </div>
-
-            {/* Live Projected Return Preview */}
-            {investInputVal > 0 && (
-              <div className="p-3.5 rounded-lg bg-slate-800/60 border border-slate-700/60 space-y-2 text-xs">
-                <div className="flex items-center justify-between text-slate-400">
-                  <span className="flex items-center space-x-1.5">
-                    <Target className="w-3.5 h-3.5 text-brand-400" />
-                    <span>Contract Cap Multiple:</span>
-                  </span>
-                  <span className="font-mono text-white font-semibold">{capMultiple.toFixed(2)}x</span>
-                </div>
-                <div className="flex items-center justify-between text-slate-400">
-                  <span>Target Return Payout:</span>
-                  <span className="font-mono text-emerald-400 font-bold">
-                    ${investTargetReturn.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-slate-400">
-                  <span>Projected Net Profit:</span>
-                  <span className="font-mono text-emerald-400 font-semibold">
-                    +${investNetProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC (+{netRoiPercent.toFixed(0)}% ROI)
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* Error Message Box */}
-            {displayError && (
-              <div className="p-3.5 rounded-lg bg-red-950/60 border border-red-500/50 text-xs text-red-200 flex items-start space-x-2.5">
-                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                <div className="flex-1">
-                  <div className="flex items-center justify-between">
-                    <strong className="block text-red-300 font-bold mb-0.5">Contribution Error</strong>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActionError(null);
-                        resetWrite();
-                      }}
-                      className="text-slate-400 hover:text-white text-xs font-mono px-1"
-                    >
-                      ✕
-                    </button>
-                  </div>
-                  <p className="text-red-200/90 leading-relaxed mt-0.5">{displayError}</p>
-                </div>
-              </div>
-            )}
-
-            {stateIndex === 0 ? (
-              <div className="space-y-2 pt-2">
-                {needsApproval ? (
-                  <button
-                    onClick={handleApprove}
-                    disabled={!isConnected || isPending || isConfirming}
-                    className="w-full py-3 rounded-lg bg-blue-500 hover:bg-blue-600 text-white font-bold text-sm transition shadow-lg shadow-blue-500/20 active:scale-95"
-                  >
-                    {isConfirming ? 'Confirming Approval...' : 'Approve USDC'}
-                  </button>
-                ) : (
-                  <button
-                    onClick={handleInvest}
-                    disabled={!isConnected || isPending || isConfirming || !investAmount}
-                    className="w-full py-3 rounded-lg bg-brand-500 hover:bg-brand-600 text-navy-950 font-bold text-sm transition shadow-lg shadow-brand-500/20 active:scale-95"
-                  >
-                    {isConfirming ? 'Confirming Investment...' : 'Confirm Contribution'}
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="p-3 rounded-lg bg-slate-800/60 border border-slate-700/60 text-xs text-slate-400 text-center">
-                This pool is currently in <strong className="text-brand-400">{stateStr}</strong> state. Crowdfunding is closed.
-              </div>
-            )}
-
-            {isConfirming && (
-              <div className="flex items-center space-x-2 text-xs text-brand-400 justify-center">
-                <Clock className="w-3.5 h-3.5 animate-spin" />
-                <span>Transaction confirming on Anvil...</span>
-              </div>
-            )}
-            {isConfirmed && (
-              <div className="flex items-center space-x-2 text-xs text-emerald-400 justify-center">
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Transaction confirmed successfully!</span>
-              </div>
+            {!isOperator && (
+              <button
+                type="button"
+                onClick={handleSetOperator}
+                disabled={
+                  !isConnected || !cUsdcConfigured || !poolConfigured || isBusy
+                }
+                className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-navy-950 font-bold text-[11px] shrink-0"
+              >
+                Authorize
+              </button>
             )}
           </div>
+
+          <div>
+            <label className="text-xs font-medium text-slate-300 block mb-1">
+              Contribution Amount (cUSDC)
+            </label>
+            <div className="relative">
+              <input
+                type="number"
+                min="0"
+                step="any"
+                value={investAmount}
+                onChange={(e) => {
+                  setInvestAmount(e.target.value);
+                  if (actionError) setActionError(null);
+                }}
+                disabled={stateIndex !== 0}
+                className="w-full bg-slate-800/90 border border-slate-700 rounded-lg px-4 py-2.5 text-white font-mono text-sm focus:outline-none focus:border-brand-500 transition disabled:opacity-50"
+                placeholder="1000"
+              />
+              <span className="absolute right-3 top-2.5 text-xs font-semibold text-slate-400">
+                cUSDC
+              </span>
+            </div>
+          </div>
+
+          {investInputVal > 0 && (
+            <div className="p-3.5 rounded-lg bg-slate-800/60 border border-slate-700/60 space-y-2 text-xs">
+              <div className="flex items-center justify-between text-slate-400">
+                <span>Contract Cap Multiple:</span>
+                <span className="font-mono text-white font-semibold">
+                  {capMultiple.toFixed(2)}x
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-400">
+                <span>Target Return Payout:</span>
+                <span className="font-mono text-emerald-400 font-bold">
+                  $
+                  {investTargetReturn.toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{' '}
+                  cUSDC
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-400">
+                <span>Projected Net Profit:</span>
+                <span className="font-mono text-emerald-400 font-semibold">
+                  +$
+                  {investNetProfit.toLocaleString(undefined, {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{' '}
+                  cUSDC (+{netRoiPercent.toFixed(0)}% ROI)
+                </span>
+              </div>
+            </div>
+          )}
+
+          {displayError && (
+            <div className="p-3.5 rounded-lg bg-red-950/60 border border-red-500/50 text-xs text-red-200 flex items-start space-x-2.5">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <div className="flex-1">
+                <div className="flex items-center justify-between">
+                  <strong className="block text-red-300 font-bold mb-0.5">
+                    Error
+                  </strong>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionError(null);
+                      resetWrite();
+                    }}
+                    className="text-slate-400 hover:text-white text-xs font-mono px-1"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <p className="text-red-200/90 leading-relaxed mt-0.5">
+                  {displayError}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {actionSuccess && !displayError && (
+            <div className="p-3 rounded-lg bg-emerald-950/40 border border-emerald-500/30 text-xs text-emerald-300 flex items-center space-x-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{actionSuccess}</span>
+            </div>
+          )}
+
+          {stateIndex === 0 ? (
+            <div className="space-y-2 pt-1">
+              {!isOperator ? (
+                <button
+                  onClick={handleSetOperator}
+                  disabled={
+                    !isConnected || !cUsdcConfigured || !poolConfigured || isBusy
+                  }
+                  className="w-full py-3 rounded-lg bg-blue-500 hover:bg-blue-600 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-sm transition shadow-lg shadow-blue-500/20 active:scale-95"
+                >
+                  {isConfirming
+                    ? 'Confirming Authorization...'
+                    : 'Set Pool as ERC-7984 Operator'}
+                </button>
+              ) : (
+                <button
+                  onClick={handleInvest}
+                  disabled={
+                    !isConnected ||
+                    !poolConfigured ||
+                    isBusy ||
+                    !investAmount
+                  }
+                  className="w-full py-3 rounded-lg bg-brand-500 hover:bg-brand-600 disabled:bg-slate-800 disabled:text-slate-500 text-navy-950 font-bold text-sm transition shadow-lg shadow-brand-500/20 active:scale-95"
+                >
+                  {isEncrypting
+                    ? 'Encrypting Amount (Zama fhEVM)...'
+                    : isConfirming
+                    ? 'Confirming on BSC Testnet...'
+                    : 'Encrypt & Invest cUSDC'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg bg-slate-800/60 border border-slate-700/60 text-xs text-slate-400 text-center">
+              This pool is currently in{' '}
+              <strong className="text-brand-400">{stateStr}</strong> state.
+              Crowdfunding is closed.
+            </div>
+          )}
+
+          {(isEncrypting || isConfirming) && (
+            <div className="flex items-center space-x-2 text-xs text-brand-400 justify-center">
+              <Clock className="w-3.5 h-3.5 animate-spin" />
+              <span>
+                {isEncrypting
+                  ? 'Generating ZK input proof via @zama-fhe/relayer-sdk...'
+                  : 'Transaction confirming on BSC Testnet...'}
+              </span>
+            </div>
+          )}
+          {isConfirmed && !isEncrypting && (
+            <div className="flex items-center space-x-2 text-xs text-emerald-400 justify-center">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Confirmed on BSC Testnet!</span>
+            </div>
+          )}
         </div>
       </div>
     </div>
