@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/joho/godotenv"
 
 	"github.com/your-org/rbf-engine/internal/chain"
@@ -275,8 +276,12 @@ func ensureCUSDCApproval(
 		return fmt.Errorf("failed to set cUSDC operator for pool %s: %w", poolAddr.Hex(), err)
 	}
 	log.Printf("[Oracle] Submitted cUSDC setOperator tx (tx: %s). Waiting for confirmation...", txApprove.Hash().Hex())
-	if _, err = bind.WaitMined(ctx, c.Client, txApprove); err != nil {
+	receipt, err := bind.WaitMined(ctx, c.Client, txApprove)
+	if err != nil {
 		return fmt.Errorf("failed waiting for setOperator tx: %w", err)
+	}
+	if receipt == nil || receipt.Status != types.ReceiptStatusSuccessful {
+		return fmt.Errorf("setOperator tx %s reverted on-chain", txApprove.Hash().Hex())
 	}
 	return nil
 }
