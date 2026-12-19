@@ -1,0 +1,31 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Compiled binaries
+*.exe
+*.dll
+*.so
+*.dylib
+engine/oracle
+engine/simulate_webhook
+engine/underwriter
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+*.local
+*.log
+
+# Foundry / Solidity
+solidity/rbf-contracts/out/
+solidity/rbf-contracts/cache/
+solidity/rbf-contracts/broadcast/*/31337/
+solidity/rbf-contracts/broadcast/**/dry-run/
+
+# OS
+.DS_Store
+Thumbs.db
