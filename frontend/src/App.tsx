@@ -1,40 +1,52 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useReadContract, usePublicClient } from 'wagmi';
 import { Navbar } from './components/Navbar';
 import { InvestorView } from './components/InvestorView';
 import { StartupView } from './components/StartupView';
 import { AdminView } from './components/AdminView';
-import { CONTRACT_ADDRESSES, FACTORY_ABI } from './config/contracts';
+import {
+  CONTRACT_ADDRESSES,
+  ConfidentialRBFPoolFactoryABI,
+  isConfiguredAddress,
+} from './config/contracts';
 
 export const App: React.FC = () => {
+  const initialPools = isConfiguredAddress(CONTRACT_ADDRESSES.DEMO_POOL)
+    ? [CONTRACT_ADDRESSES.DEMO_POOL]
+    : [];
+
   const [currentTab, setTab] = useState<'investor' | 'startup' | 'admin'>('investor');
   const [selectedPool, setSelectedPool] = useState<`0x${string}`>(CONTRACT_ADDRESSES.DEMO_POOL);
-  const [allPools, setAllPools] = useState<`0x${string}`[]>([CONTRACT_ADDRESSES.DEMO_POOL]);
+  const [allPools, setAllPools] = useState<`0x${string}`[]>(initialPools);
 
   const client = usePublicClient();
+  const factoryConfigured = isConfiguredAddress(CONTRACT_ADDRESSES.FACTORY);
 
   const { data: totalPools, refetch: refetchTotalPools } = useReadContract({
     address: CONTRACT_ADDRESSES.FACTORY,
-    abi: FACTORY_ABI,
+    abi: ConfidentialRBFPoolFactoryABI,
     functionName: 'totalPools',
+    query: { enabled: factoryConfigured },
   });
 
-  const fetchPoolsFromFactory = async () => {
-    if (!client) return;
+  const fetchPoolsFromFactory = useCallback(async () => {
+    if (!client || !factoryConfigured) return;
     try {
       const count = await client.readContract({
         address: CONTRACT_ADDRESSES.FACTORY,
-        abi: FACTORY_ABI,
+        abi: ConfidentialRBFPoolFactoryABI,
         functionName: 'totalPools',
       });
 
       const total = Number(count);
-      const poolsList: `0x${string}`[] = [CONTRACT_ADDRESSES.DEMO_POOL];
+      const poolsList: `0x${string}`[] = isConfiguredAddress(CONTRACT_ADDRESSES.DEMO_POOL)
+        ? [CONTRACT_ADDRESSES.DEMO_POOL]
+        : [];
 
       for (let i = 0; i < total; i++) {
         const poolAddr = (await client.readContract({
           address: CONTRACT_ADDRESSES.FACTORY,
-          abi: FACTORY_ABI,
+          abi: ConfidentialRBFPoolFactoryABI,
           functionName: 'allPools',
           args: [BigInt(i)],
         })) as `0x${string}`;
@@ -44,14 +56,17 @@ export const App: React.FC = () => {
         }
       }
       setAllPools(poolsList);
+      if (!isConfiguredAddress(selectedPool) && poolsList.length > 0) {
+        setSelectedPool(poolsList[0]);
+      }
     } catch (err) {
       console.error('Error fetching factory pools:', err);
     }
-  };
+  }, [client, factoryConfigured, selectedPool]);
 
   useEffect(() => {
     fetchPoolsFromFactory();
-  }, [totalPools, client]);
+  }, [totalPools, fetchPoolsFromFactory]);
 
   return (
     <div className="min-h-screen bg-navy-950 flex flex-col">
@@ -75,11 +90,11 @@ export const App: React.FC = () => {
             }}
           />
         )}
-        {currentTab === 'admin' && <AdminView />}
+        {currentTab === 'admin' && <AdminView selectedPool={selectedPool} />}
       </main>
 
       <footer className="border-t border-slate-900 py-6 text-center text-xs text-slate-500">
-        Web3 Startups Accelerator &bull; Revenue-Based Financing Protocol &bull; Running on Anvil Localhost
+        Confidential RBF &bull; Zama fhEVM Protocol &bull; BNB Smart Chain Testnet (Chain ID 97)
       </footer>
     </div>
   );
