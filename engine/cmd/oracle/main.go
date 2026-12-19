@@ -4,14 +4,17 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/joho/godotenv"
@@ -20,6 +23,15 @@ import (
 	"github.com/your-org/rbf-engine/internal/server"
 	"github.com/your-org/rbf-engine/internal/store"
 	"github.com/your-org/rbf-engine/pkg/contracts"
+)
+
+const (
+	defaultSidecarURL = "http://127.0.0.1:8081"
+	usdcPerCent       = uint64(10000)
+	erc7984MinimalABI = `[
+		{"type":"function","name":"isOperator","inputs":[{"name":"holder","type":"address"},{"name":"spender","type":"address"}],"outputs":[{"name":"","type":"bool"}],"stateMutability":"view"},
+		{"type":"function","name":"setOperator","inputs":[{"name":"operator","type":"address"},{"name":"until","type":"uint48"}],"outputs":[],"stateMutability":"nonpayable"}
+	]`
 )
 
 func main() {
@@ -32,17 +44,24 @@ func main() {
 	if httpPort == "" {
 		httpPort = "8080"
 	}
+	sidecarURL := os.Getenv("SIDECAR_URL")
+	if sidecarURL == "" {
+		sidecarURL = defaultSidecarURL
+	}
 
 	if rpcURL == "" || privateKey == "" || webhookSecret == "" {
 		log.Fatal("Missing required environment variables: RPC_URL, PRIVATE_KEY, STRIPE_WEBHOOK_SECRET")
 	}
 
-	// 1. Initialize Blockchain Client
+	// 1. Initialize Blockchain Client & FHE Encryption Sidecar Client
 	chainClient, err := chain.NewEngineChainClient(rpcURL, privateKey)
 	if err != nil {
 		log.Fatalf("Failed to initialize EVM client: %v", err)
 	}
 	log.Printf("Oracle initialized on Chain ID %s using address %s", chainClient.ChainID.String(), chainClient.From.Hex())
+
+	sidecarClient := chain.NewSidecarClient(sidecarURL)
+	log.Printf("FHE encryption sidecar configured at %s", sidecarURL)
 
 	// 2. Initialize In-Memory Store
 	appStore := store.NewMemoryStore()
@@ -57,7 +76,7 @@ func main() {
 		appStore.RegisterPool(&store.PoolMetadata{
 			PoolAddress:       demoPoolAddr,
 			StripeCustomerID:  "cus_test123",
-			RoyaltyShareBps:   500,                                  // 5% royalty
+			RoyaltyShareBps:   500,                                  // 5% royalty (computed on-chain)
 			LastSettledAt:     time.Now().Add(-31 * 24 * time.Hour), // Set as elapsed for immediate check
 			PendingGrossCents: 0,
 		})
@@ -100,7 +119,7 @@ func main() {
 	ticker := time.NewTicker(time.Duration(tickSec) * time.Second)
 	defer ticker.Stop()
 
-	go runOracleLoop(ctx, ticker, cycleDuration, appStore, chainClient)
+	go runOracleLoop(ctx, ticker, cycleDuration, appStore, chainClient, sidecarClient)
 
 	// 5. Graceful Shutdown
 	quit := make(chan os.Signal, 1)
@@ -120,6 +139,7 @@ func runOracleLoop(
 	cycleDuration time.Duration,
 	s *store.MemoryStore,
 	c *chain.EngineChainClient,
+	sidecar *chain.SidecarClient,
 ) {
 	for {
 		select {
@@ -133,31 +153,21 @@ func runOracleLoop(
 					continue
 				}
 
-				grossCents, royaltyBps, ok := s.ResetCycle(p.PoolAddress)
+				grossCents, _, ok := s.ResetCycle(p.PoolAddress)
 				if !ok || grossCents <= 0 {
 					continue
 				}
 
-				// Calculate royalty amount in USD cents
-				// e.g. $10,000 revenue (1,000,000 cents) * 500 Bps / 10000 = $500 (50,000 cents)
-				royaltyCents := (grossCents * int64(royaltyBps)) / 10000
-				if royaltyCents <= 0 {
+				grossUSDCAmount, err := centsToUSDCAtomic(grossCents)
+				if err != nil {
+					log.Printf("[Oracle] Skipping cycle for pool %s: %v", p.PoolAddress.Hex(), err)
 					continue
 				}
 
-				// Convert USD cents to USDC 6 decimals:
-				// $1.00 = 100 cents = 1,000,000 atomic units
-				// 1 cent = 10,000 atomic units
-				usdcAmount := new(big.Int).Mul(big.NewInt(royaltyCents), big.NewInt(10000))
+				log.Printf("[Oracle] Settling cycle for pool %s via encrypted depositRevenue", p.PoolAddress.Hex())
 
-				log.Printf("[Oracle] Settling 30-day cycle for pool %s: Gross Revenue: $%0.2f | Royalty to push: %s USDC atomic units",
-					p.PoolAddress.Hex(),
-					float64(grossCents)/100.0,
-					usdcAmount.String(),
-				)
-
-				if err := executeDepositRoyalty(ctx, c, p.PoolAddress, usdcAmount); err != nil {
-					log.Printf("[Oracle] Failed depositRoyalty tx on pool %s: %v", p.PoolAddress.Hex(), err)
+				if err := executeDepositRevenue(ctx, c, sidecar, p.PoolAddress, grossUSDCAmount); err != nil {
+					log.Printf("[Oracle] Failed depositRevenue tx on pool %s: %v", p.PoolAddress.Hex(), err)
 					// In production: re-queue or rollback pending balance
 				}
 			}
@@ -165,19 +175,31 @@ func runOracleLoop(
 	}
 }
 
-func executeDepositRoyalty(
+func centsToUSDCAtomic(cents int64) (uint64, error) {
+	if cents <= 0 {
+		return 0, fmt.Errorf("non-positive cents amount")
+	}
+	u := uint64(cents)
+	if u > math.MaxUint64/usdcPerCent {
+		return 0, fmt.Errorf("revenue amount overflows uint64")
+	}
+	return u * usdcPerCent, nil
+}
+
+func executeDepositRevenue(
 	ctx context.Context,
 	c *chain.EngineChainClient,
+	sidecar *chain.SidecarClient,
 	poolAddr common.Address,
-	amount *big.Int,
+	grossUSDCAmount uint64,
 ) error {
-	pool, err := contracts.NewRBFPool(poolAddr, c.Client)
+	pool, err := contracts.NewConfidentialRBFPool(poolAddr, c.Client)
 	if err != nil {
 		return err
 	}
 
-	// Verify the pool is active before submitting transaction
-	poolState, err := pool.State(nil)
+	// Verify the pool is active before encrypting or submitting transaction
+	poolState, err := pool.State(&bind.CallOpts{Context: ctx})
 	if err != nil {
 		return err
 	}
@@ -186,37 +208,13 @@ func executeDepositRoyalty(
 		return nil
 	}
 
-	// Ensure Oracle has approved the payment token for this pool
-	paymentTokenAddr, err := pool.PaymentToken(nil)
-	if err != nil {
-		return fmt.Errorf("failed to fetch payment token for pool %s: %w", poolAddr.Hex(), err)
+	if err := ensureCUSDCApproval(ctx, c, pool, poolAddr); err != nil {
+		return err
 	}
 
-	tokenContract, err := contracts.NewRBFPool(paymentTokenAddr, c.Client)
+	handle, inputProof, err := sidecar.EncryptUint64(ctx, poolAddr, c.From, grossUSDCAmount)
 	if err != nil {
-		return fmt.Errorf("failed to bind payment token %s: %w", paymentTokenAddr.Hex(), err)
-	}
-
-	allowance, err := tokenContract.Allowance(nil, c.From, poolAddr)
-	if err != nil {
-		return fmt.Errorf("failed to read allowance for pool %s: %w", poolAddr.Hex(), err)
-	}
-
-	if allowance.Cmp(amount) < 0 {
-		log.Printf("[Oracle] Approving payment token for pool %s (current allowance: %s, needed: %s)...", poolAddr.Hex(), allowance.String(), amount.String())
-		approveAuth, err := c.GetTransactor(ctx)
-		if err != nil {
-			return err
-		}
-		maxUint256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
-		txApprove, err := tokenContract.Approve(approveAuth, poolAddr, maxUint256)
-		if err != nil {
-			return fmt.Errorf("failed to approve payment token for pool %s: %w", poolAddr.Hex(), err)
-		}
-		log.Printf("[Oracle] Approved payment token (tx: %s). Waiting for confirmation...", txApprove.Hash().Hex())
-		if _, err = bind.WaitMined(ctx, c.Client, txApprove); err != nil {
-			return fmt.Errorf("failed waiting for approve tx: %w", err)
-		}
+		return fmt.Errorf("failed to encrypt revenue via sidecar: %w", err)
 	}
 
 	auth, err := c.GetTransactor(ctx)
@@ -224,11 +222,61 @@ func executeDepositRoyalty(
 		return err
 	}
 
-	tx, err := pool.DepositRoyalty(auth, amount)
+	tx, err := pool.DepositRevenue(auth, handle, inputProof)
 	if err != nil {
 		return err
 	}
 
-	log.Printf("[Oracle] Submitted depositRoyalty tx: %s", tx.Hash().Hex())
+	log.Printf("[Oracle] Submitted encrypted depositRevenue tx on pool %s (tx: %s, handle: 0x%x)", poolAddr.Hex(), tx.Hash().Hex(), handle)
+	return nil
+}
+
+func ensureCUSDCApproval(
+	ctx context.Context,
+	c *chain.EngineChainClient,
+	pool *contracts.ConfidentialRBFPool,
+	poolAddr common.Address,
+) error {
+	cUSDCAddr, err := pool.CUSDC(&bind.CallOpts{Context: ctx})
+	if err != nil {
+		return fmt.Errorf("failed to fetch cUSDC address for pool %s: %w", poolAddr.Hex(), err)
+	}
+	if cUSDCAddr == (common.Address{}) {
+		return fmt.Errorf("pool %s returned zero cUSDC address", poolAddr.Hex())
+	}
+
+	parsedABI, err := abi.JSON(strings.NewReader(erc7984MinimalABI))
+	if err != nil {
+		return fmt.Errorf("failed to parse ERC-7984 minimal ABI: %w", err)
+	}
+
+	cUSDC := bind.NewBoundContract(cUSDCAddr, parsedABI, c.Client, c.Client, c.Client)
+	var out []interface{}
+	if err := cUSDC.Call(&bind.CallOpts{Context: ctx}, &out, "isOperator", c.From, poolAddr); err != nil {
+		return fmt.Errorf("failed to check cUSDC operator status for pool %s: %w", poolAddr.Hex(), err)
+	}
+	if len(out) == 0 {
+		return fmt.Errorf("empty response checking cUSDC operator status for pool %s", poolAddr.Hex())
+	}
+
+	isOp := *abi.ConvertType(out[0], new(bool)).(*bool)
+	if isOp {
+		return nil
+	}
+
+	log.Printf("[Oracle] Authorizing pool %s as cUSDC operator...", poolAddr.Hex())
+	approveAuth, err := c.GetTransactor(ctx)
+	if err != nil {
+		return err
+	}
+	maxUint48 := new(big.Int).SetUint64((1 << 48) - 1)
+	txApprove, err := cUSDC.Transact(approveAuth, "setOperator", poolAddr, maxUint48)
+	if err != nil {
+		return fmt.Errorf("failed to set cUSDC operator for pool %s: %w", poolAddr.Hex(), err)
+	}
+	log.Printf("[Oracle] Submitted cUSDC setOperator tx (tx: %s). Waiting for confirmation...", txApprove.Hash().Hex())
+	if _, err = bind.WaitMined(ctx, c.Client, txApprove); err != nil {
+		return fmt.Errorf("failed waiting for setOperator tx: %w", err)
+	}
 	return nil
 }
