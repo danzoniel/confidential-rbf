@@ -29,3 +29,6 @@ solidity/rbf-contracts/broadcast/**/dry-run/
 # OS
 .DS_Store
 Thumbs.db
+
+# SDD scratch
+.superpowers/
