@@ -10,6 +10,7 @@ import {
 import { parseUnits } from 'viem';
 import { Wallet, LogOut, Coins, ShieldCheck, Sparkles } from 'lucide-react';
 import { CONTRACT_ADDRESSES, USDCMockABI, isConfiguredAddress } from '../config/contracts';
+import { ANVIL_RPC_URL, IS_ANVIL_MODE } from '../config/wagmi';
 
 interface NavbarProps {
   currentTab: 'investor' | 'startup' | 'admin';
@@ -42,6 +43,18 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, setTab }) => {
   const handleFaucet = async () => {
     if (!address || !usdcConfigured) return;
     try {
+      if (IS_ANVIL_MODE) {
+        await fetch(ANVIL_RPC_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'anvil_setBalance',
+            params: [address, '0x8ac7230489e80000'], // 10 ETH
+          }),
+        });
+      }
       await writeContractAsync({
         address: CONTRACT_ADDRESSES.USDC_MOCK,
         abi: USDCMockABI,
@@ -68,7 +81,7 @@ export const Navbar: React.FC<NavbarProps> = ({ currentTab, setTab }) => {
                 ConfidentialRBF
               </span>
               <span className="ml-2 text-xs font-mono px-2 py-0.5 rounded bg-brand-900/60 text-brand-400 border border-brand-500/30">
-                BSC Testnet 97
+                {IS_ANVIL_MODE ? 'Anvil Local 31337' : 'BSC Testnet 97'}
               </span>
             </div>
           </div>
